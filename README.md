@@ -1,4 +1,4 @@
-![VaultWares](icons/vault-central-logo.png) ![License](https://img.shields.io/badge/license-ISC-lightgrey?style=for-the-badge) ![Chrome](https://img.shields.io/badge/Chrome-Supported-yellow?style=for-the-badge&logo=googlechrome) ![Firefox](https://img.shields.io/badge/Firefox-Supported-orange?style=for-the-badge&logo=firefox)
+![VaultWares](icons/vault-central-drawn-logo.png) ![License](https://img.shields.io/badge/license-ISC-lightgrey?style=for-the-badge) ![Chrome](https://img.shields.io/badge/Chrome-Supported-yellow?style=for-the-badge&logo=googlechrome) ![Firefox](https://img.shields.io/badge/Firefox-Supported-orange?style=for-the-badge&logo=firefox)
 
 # 🛡️ Vault Central — by VaultWares
 
