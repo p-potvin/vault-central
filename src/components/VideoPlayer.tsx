@@ -27,6 +27,7 @@ interface VideoPlayerProps {
   onSelectVideo?: (video: VideoData) => void;
   onRefresh?: () => Promise<void>;
   isRefreshing?: boolean;
+  refreshCount?: number;
 }
 
 interface UploadedTrack {
@@ -43,7 +44,8 @@ export function VideoPlayer({
   onClose,
   onSelectVideo,
   onRefresh,
-  isRefreshing = false
+  isRefreshing = false,
+  refreshCount = 0
 }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const scrubVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -274,7 +276,7 @@ export function VideoPlayer({
         scrubHlsRef.current = null;
       }
     };
-  }, [video.rawVideoSrc, video.url]);
+  }, [video.rawVideoSrc, video.url, refreshCount]);
 
   // Save Progress periodically
   useEffect(() => {

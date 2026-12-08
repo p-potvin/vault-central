@@ -8,6 +8,7 @@
  */
 import Hls from 'hls.js';
 import { captureFrames, type FrameCaptureResult } from './frame-capture';
+import { isInterceptableStreamUrl } from './media-url-ranker';
 
 /**
  * Below this many usable frames the result is not worth storing: a stalling seek
@@ -38,7 +39,7 @@ export interface PreviewGenerationResult {
 }
 
 function isHlsUrl(mediaUrl: string): boolean {
-  return mediaUrl.includes('.m3u8') || mediaUrl.includes('manifest');
+  return isInterceptableStreamUrl(mediaUrl);
 }
 
 /**
@@ -55,12 +56,18 @@ export async function generatePreview(
   if (!hls) {
     // Fetch to a blob first so seeks are local. Seeking a remote source directly
     // means a range request per seek, which is what made capture crawl.
-    const response = await fetch(mediaUrl, { headers: { 'User-Agent': navigator.userAgent } });
-    if (!response.ok) return { blob: null, reason: `fetch failed: ${response.status}` };
-
-    const videoBlob = await response.blob();
-    if (videoBlob.size < 1000) return { blob: null, reason: 'fetched body too small (blocked?)' };
-    objectUrl = URL.createObjectURL(videoBlob);
+    // Fall back to direct <video src> if fetch is blocked by CORS or network rules.
+    try {
+      const response = await fetch(mediaUrl);
+      if (response.ok) {
+        const videoBlob = await response.blob();
+        if (videoBlob.size >= 1000) {
+          objectUrl = URL.createObjectURL(videoBlob);
+        }
+      }
+    } catch {
+      // Fall back to loading mediaUrl directly in the <video> element below.
+    }
   }
 
   return new Promise<PreviewGenerationResult>((resolve) => {
@@ -96,8 +103,11 @@ export async function generatePreview(
       } else {
         return finish({ blob: null, reason: 'HLS unsupported' });
       }
-    } else {
+    } else if (objectUrl) {
       video.src = objectUrl;
+    } else {
+      video.crossOrigin = 'anonymous';
+      video.src = mediaUrl;
     }
 
     video.addEventListener('error', () => finish({ blob: null, reason: 'video load error' }));

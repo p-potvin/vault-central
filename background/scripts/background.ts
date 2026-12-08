@@ -11,6 +11,7 @@ import {
 import { deletePreview, clearPreviews as dbClearPreviews } from '../../src/lib/dexie-store';
 import { generatePreview } from '../../src/lib/preview-generator';
 import { isExpiringMediaUrl, isSafeLinkReplacement, isSweepDue, selectRefreshCandidates } from '../../src/lib/stale-links';
+import { isInterceptableDirectVideoUrl, isInterceptableStreamUrl, pickBetterMediaCandidate } from '../../src/lib/media-url-ranker';
 import { canExtractDirectVideoInPlace, extractDirectVideo } from '../../src/lib/direct-video-extract';
 import {
     savePreviewBlob,
@@ -112,7 +113,8 @@ export interface ExtractionResult {
     src: string | null;
     metadata: {
         title: string;
-        thumbnail: string; // Used for the WebM or JPEG base64
+        thumbnail: string; // Static image fallback (og:image or tab screenshot)
+        previewPayload?: string; // JSON frame sequence or WebM data URL
         duration: number;
         author: string;
         views: string;
@@ -356,13 +358,12 @@ async function doTabExtraction(targetUrl: string, ctx: ExtractionContext = {}): 
 
             if (browser.webRequest) {
                 webRequestListener = (details) => {
-                    const lowercaseUrl = details.url.toLowerCase();
                     if (details.tabId === scraperTabId) {
-                        const isStream = lowercaseUrl.includes('.m3u8') || lowercaseUrl.includes('manifest') || lowercaseUrl.includes('.ts');
-                        const isDirectVideo = /\.(mp4|webm|flv|mkv|mov)(\?|$)/.test(lowercaseUrl);
+                        const isStream = isInterceptableStreamUrl(details.url);
+                        const isDirectVideo = isInterceptableDirectVideoUrl(details.url);
                         if (isStream || isDirectVideo) {
                             logger.log("[doTabExtraction] Network intercept:", details.url, "| isStream:", isStream, "| isDirectVideo:", isDirectVideo);
-                            if (!latestM3u8 || isStream) latestM3u8 = details.url;
+                            latestM3u8 = pickBetterMediaCandidate(latestM3u8, details.url, true);
                         }
                     }
                 };
@@ -422,8 +423,8 @@ async function doTabExtraction(targetUrl: string, ctx: ExtractionContext = {}): 
                 try {
                     const results = await browser.scripting.executeScript({
                         target: { tabId: scraperTabId },
-                        args: [{ originUrl: ctx.originUrl ?? '', originTitle: ctx.originTitle ?? '' }],
-                        func: async (injectedCtx: { originUrl: string; originTitle: string }) => {
+                        args: [{ originUrl: ctx.originUrl ?? '', originTitle: ctx.originTitle ?? '', linkOnly: Boolean(ctx.linkOnly) }],
+                        func: async (injectedCtx: { originUrl: string; originTitle: string; linkOnly: boolean }) => {
                             const delay = (ms: number) => new Promise(r => setTimeout(r, ms));
 
                             // Decision-tree #1b detection: did the scraper tab land on the
@@ -490,16 +491,27 @@ async function doTabExtraction(targetUrl: string, ctx: ExtractionContext = {}): 
 
                                             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
                                             try {
-                                                // Check for tainted canvas
-                                                ctx.getImageData(canvas.width / 2, canvas.height / 2, 1, 1);
-                                                const dataUrl = canvas.toDataURL('image/webp', 0.5);
-                                                frames.push(dataUrl);
+                                                // Check for tainted canvas and skip flat/blank frames
+                                                const { data: pixels } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                                                const stride = 4 * 97;
+                                                const r0 = pixels[0], g0 = pixels[1], b0 = pixels[2];
+                                                let uniform = true;
+                                                for (let p = stride; p < pixels.length; p += stride) {
+                                                    if (pixels[p] !== r0 || pixels[p + 1] !== g0 || pixels[p + 2] !== b0) {
+                                                        uniform = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!uniform) {
+                                                    const dataUrl = canvas.toDataURL('image/webp', 0.5);
+                                                    frames.push(dataUrl);
+                                                }
                                             } catch (err) {
                                                 console.warn("[VaultCentral] Canvas tainted, CORS block on video source.");
                                             }
                                         }
 
-                                        if (frames.length > 0) {
+                                        if (frames.length >= 4) {
                                             const payload = {
                                                 isFrames: true,
                                                 frames: frames
@@ -612,7 +624,7 @@ async function doTabExtraction(targetUrl: string, ctx: ExtractionContext = {}): 
                             };
 
                             const findBestVideoAndMeta = async () => {
-                                const metadata = { title: document.title, thumbnail: '', duration: 0, author: '', views: '', tags: [] as string[], likes: '', date: '' };
+                                const metadata = { title: document.title, thumbnail: '', previewPayload: '', duration: 0, author: '', views: '', tags: [] as string[], likes: '', date: '' };
                                 const getMeta = (prop: string, name: string) => {
                                     const el = document.querySelector(`meta[property="${prop}"], meta[name="${name}"]`);
                                     return el ? (el as HTMLMetaElement).content : '';
@@ -649,6 +661,9 @@ async function doTabExtraction(targetUrl: string, ctx: ExtractionContext = {}): 
                                 if (candidates.length === 0) return { src: null, metadata };
 
                                 const sorted = [...candidates].sort((a, b) => {
+                                    const aReal = a.src !== null && a.urlScore >= 0 ? 1 : 0;
+                                    const bReal = b.src !== null && b.urlScore >= 0 ? 1 : 0;
+                                    if (bReal !== aReal) return bReal - aReal;
                                     if (b.idClassBoost !== a.idClassBoost) return b.idClassBoost - a.idClassBoost;
                                     if (b.area !== a.area) return b.area - a.area;
                                     if (a.centerDistance !== b.centerDistance) return a.centerDistance - b.centerDistance;
@@ -657,15 +672,17 @@ async function doTabExtraction(targetUrl: string, ctx: ExtractionContext = {}): 
                                 const best = sorted[0];
 
                                 if (best.el.duration && !isNaN(best.el.duration)) metadata.duration = best.el.duration;
-                                const frames = await captureWebpFramesPreview(best.el);
-                                if (frames) metadata.thumbnail = frames;
+                                if (!injectedCtx.linkOnly) {
+                                    const frames = await captureWebpFramesPreview(best.el);
+                                    if (frames) metadata.previewPayload = frames;
+                                }
 
                                 return { src: best.src, metadata };
                             };
 
                             // First pass: maybe the page already has the player ready
                             let result = await findBestVideoAndMeta();
-                            if (!result.src && !result.metadata.thumbnail?.startsWith('data:application/json')) {
+                            if (!result.src && !result.metadata.previewPayload && !result.metadata.thumbnail?.startsWith('data:application/json')) {
                                 // Decision-tree #2b: messy page — escalate
                                 await delay(1500);
                                 await aggressiveTrigger();
@@ -682,7 +699,7 @@ async function doTabExtraction(targetUrl: string, ctx: ExtractionContext = {}): 
                     const foundResult = results[0]?.result as ExtractionResult | undefined;
                     logger.log("[doTabExtraction] Injected script result - src:", foundResult?.src ?? 'null', "| thumbnail length:", foundResult?.metadata?.thumbnail?.length ?? 0, "| latestM3u8:", latestM3u8 ?? 'null');
 
-                    if (!foundResult?.metadata?.thumbnail && scraperTabId !== undefined) {
+                    if (!ctx.linkOnly && !foundResult?.metadata?.thumbnail && !foundResult?.metadata?.previewPayload && scraperTabId !== undefined) {
                         try {
                             logger.log("[doTabExtraction] No thumbnail from injected script. Attempting captureTab fallback on tabId:", scraperTabId);
                             await browser.tabs.update(scraperTabId, { active: true });
@@ -702,20 +719,22 @@ async function doTabExtraction(targetUrl: string, ctx: ExtractionContext = {}): 
                         }
                     }
 
-                    if (latestM3u8 && foundResult) {
-                        logger.log("[doTabExtraction] Resolving with network-intercepted src:", latestM3u8, "| thumbnail:", !!foundResult.metadata.thumbnail);
-                        foundResult.src = latestM3u8;
-                        cleanup(foundResult, "Intercepted network src");
-                    } else if (foundResult?.src) {
-                        logger.log("[doTabExtraction] Resolving with DOM-extracted src:", foundResult.src, "| thumbnail:", !!foundResult.metadata.thumbnail);
-                        cleanup(foundResult, "DOM extraction success");
-                    } else if (latestM3u8) {
+                    const bestSrc = pickBetterMediaCandidate(foundResult?.src, latestM3u8, false);
+                    if (bestSrc && foundResult) {
+                        logger.log("[doTabExtraction] Resolving with best src:", bestSrc, "| dom:", foundResult.src ?? 'null', "| net:", latestM3u8 ?? 'null');
+                        foundResult.src = bestSrc;
+                        cleanup(foundResult, bestSrc === latestM3u8 ? "Intercepted network src" : "DOM extraction success");
+                    } else if (bestSrc) {
                         logger.log("[doTabExtraction] Resolving with network-only fallback. No DOM src. thumbnail:", !!(foundResult?.metadata?.thumbnail));
-                        cleanup({ src: latestM3u8, metadata: foundResult?.metadata ?? defaultMetadata }, "Network fallback");
+                        cleanup({ src: bestSrc, metadata: foundResult?.metadata ?? defaultMetadata }, "Network fallback");
                     } else {
                         logger.warn("[doTabExtraction] No src found. Scheduling 2s timeout fallback.");
                         setTimeout(() => {
-                            cleanup(latestM3u8 ? { src: latestM3u8, metadata: foundResult?.metadata ?? defaultMetadata } : (foundResult ?? null), "Timeout fallback");
+                            const fallbackSrc = pickBetterMediaCandidate(foundResult?.src, latestM3u8, false);
+                            const payload = fallbackSrc
+                                ? { src: fallbackSrc, metadata: foundResult?.metadata ?? defaultMetadata }
+                                : (foundResult ?? null);
+                            cleanup(payload, "Timeout fallback");
                         }, 2000);
                     }
                 } catch (e) {
@@ -793,11 +812,15 @@ async function runCapturePipeline(data: any, tabId?: number, windowId?: number):
                 const meta = extracted.metadata;
                 if (meta.title) { logger.log("[runCapturePipeline] Scraped title:", meta.title); data.title = meta.title; }
                 if (meta.author) { logger.log("[runCapturePipeline] Scraped author:", meta.author); data.author = meta.author; }
+                if (meta.previewPayload?.startsWith('data:application/json') || meta.previewPayload?.startsWith('data:video')) {
+                    logger.log("[runCapturePipeline] Scraped previewPayload present (len:", meta.previewPayload.length, "). Saving it as binary preview.");
+                    capturedWebmPreviewDataUrl = meta.previewPayload;
+                }
                 if (meta.thumbnail?.startsWith('data:application/json') || meta.thumbnail?.startsWith('data:video')) {
-                    logger.log("[runCapturePipeline] Scraped preview payload present (len:", meta.thumbnail.length, "). Saving it as binary preview instead of metadata thumbnail.");
-                    capturedWebmPreviewDataUrl = meta.thumbnail;
+                    logger.log("[runCapturePipeline] Scraped preview payload present in thumbnail (len:", meta.thumbnail.length, "). Saving it as binary preview instead of metadata thumbnail.");
+                    if (!capturedWebmPreviewDataUrl) capturedWebmPreviewDataUrl = meta.thumbnail;
                 } else if (meta.thumbnail) {
-                    logger.log("[runCapturePipeline] Scraped thumbnail present (len:", meta.thumbnail.length, "). Replacing fallback.");
+                    logger.log("[runCapturePipeline] Scraped static thumbnail present (len:", meta.thumbnail.length, "). Replacing fallback.");
                     data.thumbnail = meta.thumbnail;
                 } else {
                     logger.log("[runCapturePipeline] Scraped thumbnail is EMPTY. Preserving existing thumbnail.");
@@ -853,7 +876,7 @@ async function runCapturePipeline(data: any, tabId?: number, windowId?: number):
                 logger.warn("[runCapturePipeline] Failed to save injected preview payload to Dexie:", err);
             }
         }
-        if (previewPersisted) {
+        if (previewPersisted && (data.thumbnail?.startsWith('data:application/json') || data.thumbnail?.startsWith('data:video'))) {
             data.thumbnail = "";
         }
 

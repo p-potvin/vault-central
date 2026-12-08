@@ -173,6 +173,7 @@ export const VaultDashboard: React.FC = () => {
   const [playingVideo, setPlayingVideo] = useState<VideoData | null>(null);
   const [videoError, setVideoError] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [refreshCount, setRefreshCount] = useState<number>(0);
 
   // PIN Settings
   const [pinSettings, setPinSettings] = useState<any>(null);
@@ -849,13 +850,19 @@ export const VaultDashboard: React.FC = () => {
               if (response?.rejected === 'preview') {
                 setToastMessage({ msg: "Only a preview clip was found — keeping the current link.", type: "error" });
               } else if (response && response.src) {
-                const updated = { ...playingVideo, rawVideoSrc: response.src };
+                const updated: VideoData = {
+                  ...playingVideo,
+                  rawVideoSrc: response.src,
+                  previewStatus: undefined,
+                };
                 setPlayingVideo(updated);
+                setRefreshCount((c) => c + 1);
                 
                 const all = await getSavedVideos();
                 const idx = all.findIndex(v => v.url === playingVideo.url);
                 if (idx !== -1) {
                   all[idx].rawVideoSrc = response.src;
+                  delete all[idx].previewStatus;
                   await saveVideos(all);
                   setItems(all);
                 }
@@ -868,6 +875,7 @@ export const VaultDashboard: React.FC = () => {
             }
           }}
           isRefreshing={isRefreshing}
+          refreshCount={refreshCount}
         />
       )}
 

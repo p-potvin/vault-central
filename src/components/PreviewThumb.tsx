@@ -1,6 +1,5 @@
 import browser from 'webextension-polyfill';
 import React, { useEffect, useState, useRef } from 'react';
-import { getSavedVideos, saveVideos } from '../lib/storage-vault';
 import { getPreviewForVideo, isDisplayableImageThumbnail } from '../lib/dashboard-utils';
 import * as Icons from '../lib/icons';
 import { type VideoData } from '../types/schemas';
@@ -41,29 +40,20 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
   const [currentFrame, setCurrentFrame] = useState(0);
   const [isHovering, setIsHovering] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [failedThisSession, setFailedThisSession] = useState(false);
   const wasHovering = useRef(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   /** Latest enter handler, so the card listener below never calls a stale closure. */
   const enterHandlerRef = useRef<() => void>(() => {});
-
-  const markPreviewAsFailed = async (videoUrl: string) => {
-    try {
-      const saved = await getSavedVideos();
-      const idx = saved.findIndex(v => v.url === videoUrl);
-      if (idx !== -1) {
-        saved[idx].previewStatus = 'failed';
-        await saveVideos(saved);
-        console.log(`[PreviewThumb] Marked preview as failed in storage for: ${videoUrl}`);
-      }
-    } catch (e) {
-      console.error("[PreviewThumb] Failed to mark preview as failed:", e);
-    }
-  };
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    if (video.previewStatus === 'failed') return;
+    setFailedThisSession(false);
+  }, [video.url, video.rawVideoSrc]);
 
+  useEffect(() => {
     let active = true;
     let retryIndex = 0;
     const retryDelays = [2000, 5000, 15000, 30000];
@@ -79,22 +69,31 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
           } else if (retryIndex < retryDelays.length) {
             console.debug(`[PreviewThumb] no blob, scheduling retry ${retryIndex + 1} for: ${video.url}`);
             const delay = retryDelays[retryIndex++];
-            setTimeout(attempt, delay);
+            retryTimerRef.current = setTimeout(attempt, delay);
           } else {
             console.debug(`[PreviewThumb] all polling attempts exhausted for: ${video.url}`);
-            void markPreviewAsFailed(video.url);
           }
         })
         .catch((err) => {
           console.error(`[PreviewThumb] error during attempt for: ${video.url}`, err);
           if (!active || retryIndex >= retryDelays.length) return;
           const delay = retryDelays[retryIndex++];
-          setTimeout(attempt, delay);
+          retryTimerRef.current = setTimeout(attempt, delay);
         });
     };
 
     attempt();
-    return () => { active = false; };
+    return () => {
+      active = false;
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      if (hoverPollRef.current) {
+        clearInterval(hoverPollRef.current);
+        hoverPollRef.current = null;
+      }
+    };
   }, [video.url, video.rawVideoSrc, video.previewStatus]);
 
   // Control video play/pause based on hover state (for pre-generated WebM previews)
@@ -126,7 +125,7 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
 
   useEffect(() => {
     if (!blob) return;
-    if (blob.type === 'application/json') {
+    if (blob.type.startsWith('application/json')) {
       const reader = new FileReader();
       reader.onload = () => {
         try {
@@ -164,7 +163,7 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
     setIsHovering(true);
     
     // Check if we already have it in state
-    if (previewBlob || frameSequence || video.previewStatus === 'failed') {
+    if (previewBlob || frameSequence || failedThisSession) {
       return;
     }
 
@@ -201,21 +200,31 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
             startedPolling = true;
             // Poll for the result until it appears in DB or timeout (20s)
             let attempts = 0;
-            const poll = setInterval(async () => {
+            if (hoverPollRef.current) clearInterval(hoverPollRef.current);
+            hoverPollRef.current = setInterval(async () => {
                 const retryBlob = await getPreviewForVideo(video);
                 if (isUsablePreview(retryBlob)) {
                     setBlob(retryBlob);
                     setIsProcessing(false);
-                    clearInterval(poll);
+                    if (hoverPollRef.current) {
+                      clearInterval(hoverPollRef.current);
+                      hoverPollRef.current = null;
+                    }
                 } else if (attempts++ >= 40) { // 40 * 500ms = 20s
                     setIsProcessing(false);
-                    clearInterval(poll);
-                    void markPreviewAsFailed(video.url);
+                    setFailedThisSession(true);
+                    if (hoverPollRef.current) {
+                      clearInterval(hoverPollRef.current);
+                      hoverPollRef.current = null;
+                    }
                 }
             }, 500);
+        } else {
+          setFailedThisSession(true);
         }
       } catch (e) {
         console.error("[PreviewThumb] Error sending generate_preview message:", e);
+        setFailedThisSession(true);
       } finally {
         if (!startedPolling) {
           setIsProcessing(false);
@@ -281,7 +290,7 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
           playsInline
           onError={() => {
             console.warn(`[PreviewThumb] Stored preview failed to decode for: ${video.url}`);
-            void markPreviewAsFailed(video.url);
+            setFailedThisSession(true);
             setPreviewBlob(null);
           }}
         />
@@ -312,7 +321,7 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
       ) : (
         !previewBlob && !frameSequence && isHovering && (
           <div className="absolute bottom-2 left-2 bg-black/60 text-[8px] text-white px-1 rounded uppercase tracking-tighter z-10">
-            {video.previewStatus === 'failed' ? 'Preview failed' : 'Generating preview…'}
+            {failedThisSession ? 'Preview unavailable' : 'Generating preview…'}
           </div>
         )
       )}
