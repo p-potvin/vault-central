@@ -54,6 +54,10 @@ export function VideoPlayer({
   const seekAreaRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const scrubHlsRef = useRef<Hls | null>(null);
+  /** Source currently attached to the hidden scrub video, if any. */
+  const scrubSourceRef = useRef<string | null>(null);
+  /** Item URL whose expired link was already auto-refreshed this session. */
+  const autoRefreshedForRef = useRef<string | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -213,7 +217,9 @@ export function VideoPlayer({
         if (videoEl) {
           const hls = new Hls({
             enableWorker: true,
-            lowLatencyMode: true,
+            // Saved items are VOD; low-latency mode is for live edges and only
+            // adds part-segment requests.
+            lowLatencyMode: false,
           });
           hlsRef.current = hls;
           hls.loadSource(video.rawVideoSrc);
@@ -230,15 +236,6 @@ export function VideoPlayer({
             }
           });
         }
-        if (scrubEl) {
-          const scrubHls = new Hls({
-            enableWorker: true,
-            lowLatencyMode: true,
-          });
-          scrubHlsRef.current = scrubHls;
-          scrubHls.loadSource(video.rawVideoSrc);
-          scrubHls.attachMedia(scrubEl);
-        }
       } else {
         if (videoEl && videoEl.canPlayType('application/vnd.apple.mpegurl')) {
           videoEl.src = video.rawVideoSrc;
@@ -247,9 +244,6 @@ export function VideoPlayer({
           }
         } else {
           setVideoError(true);
-        }
-        if (scrubEl && scrubEl.canPlayType('application/vnd.apple.mpegurl')) {
-          scrubEl.src = video.rawVideoSrc;
         }
       }
     } else {
@@ -260,13 +254,14 @@ export function VideoPlayer({
           videoEl.currentTime = savedProgress;
         }
       }
-      if (scrubEl) {
-        scrubEl.src = video.rawVideoSrc;
-        scrubEl.load();
-      }
     }
 
     return () => {
+      scrubSourceRef.current = null;
+      if (scrubEl) {
+        scrubEl.removeAttribute('src');
+        scrubEl.load();
+      }
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -277,6 +272,18 @@ export function VideoPlayer({
       }
     };
   }, [video.rawVideoSrc, video.url, refreshCount]);
+
+  /**
+   * An expired signed link is the usual cause of a load error. Refresh it once,
+   * automatically, rather than making the user find the button; if the fresh
+   * link fails too, the error panel stays up with the manual refresh.
+   */
+  useEffect(() => {
+    if (!videoError || !onRefresh || isRefreshing) return;
+    if (autoRefreshedForRef.current === video.url) return;
+    autoRefreshedForRef.current = video.url;
+    void onRefresh();
+  }, [videoError, onRefresh, isRefreshing, video.url]);
 
   // Save Progress periodically
   useEffect(() => {
@@ -562,10 +569,46 @@ export function VideoPlayer({
     }
 
     // Seek the hidden video element for canvas update
-    const scrubVideo = scrubVideoRef.current;
+    const scrubVideo = ensureScrubSource();
     if (scrubVideo) {
       scrubVideo.currentTime = targetTime;
     }
+  };
+
+  /**
+   * Attach the source to the hidden scrub video on first hover of the seek bar.
+   *
+   * It used to be attached with preload="auto" (and its own hls.js instance)
+   * the moment the player opened, so every video was downloaded twice in
+   * parallel and the visible one got half the bandwidth. Now nothing loads
+   * until a scrub preview is actually wanted, and then at the lowest quality.
+   */
+  const ensureScrubSource = (): HTMLVideoElement | null => {
+    const scrubEl = scrubVideoRef.current;
+    const src = video.rawVideoSrc;
+    if (!scrubEl || !src) return null;
+    if (scrubSourceRef.current === src) return scrubEl;
+    scrubSourceRef.current = src;
+
+    const isHls = src.toLowerCase().includes('.m3u8') || src.toLowerCase().includes('manifest');
+    if (isHls && Hls.isSupported()) {
+      const scrubHls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        startLevel: 0,
+        capLevelToPlayerSize: true,
+        maxBufferLength: 2,
+        maxMaxBufferLength: 4,
+        backBufferLength: 0,
+      });
+      scrubHlsRef.current = scrubHls;
+      scrubHls.loadSource(src);
+      scrubHls.attachMedia(scrubEl);
+    } else {
+      scrubEl.preload = 'metadata';
+      scrubEl.src = src;
+    }
+    return scrubEl;
   };
 
   const handleSeekMouseLeave = () => {
@@ -726,12 +769,15 @@ export function VideoPlayer({
             }
           }}
         >
-          {video.rawVideoSrc && !videoError ? (
+          {/* The element stays mounted through errors. It used to be swapped out
+            * for the error panel, so after a link refresh the new source was
+            * attached to nothing and only a close/reopen would play it. */}
+          {video.rawVideoSrc && (
             <video
               ref={videoRef}
               autoPlay
               preload="auto"
-              className="w-full h-full object-contain"
+              className={cn("w-full h-full object-contain", videoError && "invisible")}
               playsInline
               onClick={(e) => {
                 // In PiP the click means "bring this back", not "pause". It used
@@ -763,8 +809,9 @@ export function VideoPlayer({
                 />
               )}
             </video>
-          ) : videoError ? (
-            <div className="text-center space-y-4 p-6 pointer-events-auto">
+          )}
+          {videoError ? (
+            <div className="absolute inset-0 z-20 flex flex-col items-center justify-center text-center space-y-4 p-6 pointer-events-auto">
               <div className="w-12 h-12 bg-red-950/40 border border-red-500/30 rounded-full flex items-center justify-center mx-auto text-red-500 animate-pulse">
                 <XIcon size={24} />
               </div>
@@ -793,7 +840,7 @@ export function VideoPlayer({
                 </a>
               </div>
             </div>
-          ) : (
+          ) : !video.rawVideoSrc && (
             <div className="flex flex-col items-center gap-2">
               <LoaderIcon className="animate-spin text-[var(--console-active)]" size={32} />
               <span className="text-[10px] text-zinc-500 uppercase tracking-widest">Awaiting Media Feed</span>
@@ -866,11 +913,11 @@ export function VideoPlayer({
         </div>
 
         {/* Hidden scrub video for trickplay seeking */}
-        {video.rawVideoSrc && !videoError && (
+        {video.rawVideoSrc && (
           <video
             ref={scrubVideoRef}
             muted
-            preload="auto"
+            preload="none"
             style={{ display: 'none' }}
             onSeeked={handleScrubSeeked}
           />

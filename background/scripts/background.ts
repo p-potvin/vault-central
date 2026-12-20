@@ -2,6 +2,7 @@ import browser from 'webextension-polyfill';
 import {
     base64ToBytes,
     bytesToBase64,
+    ensureSavedUrlIndex,
     getBackupSettings,
     getSavedVideos,
     recordBackupResult,
@@ -10,7 +11,7 @@ import {
 } from '../../src/lib/storage-vault';
 import { deletePreview, clearPreviews as dbClearPreviews } from '../../src/lib/dexie-store';
 import { generatePreview } from '../../src/lib/preview-generator';
-import { isExpiringMediaUrl, isSafeLinkReplacement, isSweepDue, selectRefreshCandidates } from '../../src/lib/stale-links';
+import { isExpiringMediaUrl, isSafeLinkReplacement, isSweepDue, refreshTargetFor, selectRefreshCandidates } from '../../src/lib/stale-links';
 import { isInterceptableDirectVideoUrl, isInterceptableStreamUrl, pickBetterMediaCandidate } from '../../src/lib/media-url-ranker';
 import { canExtractDirectVideoInPlace, extractDirectVideo } from '../../src/lib/direct-video-extract';
 import {
@@ -768,7 +769,41 @@ async function openDashboard() {
     }
 }
 
+/**
+ * URLs with a capture in flight. A second Alt+X on the same card, or the page
+ * listener and the extension command both firing for one keypress, would
+ * otherwise each open a scraper window and download the video for nothing.
+ */
+const capturesInFlight = new Set<string>();
+
 async function runCapturePipeline(data: any, tabId?: number, windowId?: number): Promise<any> {
+    const key = String(data?.url || '');
+    if (capturesInFlight.has(key)) {
+        logger.log("[runCapturePipeline] Capture already running for:", key);
+        return { success: false, message: "Item already being captured" };
+    }
+    // Check before the expensive part: extraction opens a window and may fetch
+    // the whole video, which is wasted work for an item already saved.
+    // The URL index is enough to answer this; it only falls back to the full
+    // records on a vault whose index has not been built yet.
+    const stored: any = await browser.storage.local.get(STORAGE_KEYS.SAVED_URL_INDEX);
+    const indexed = stored?.[STORAGE_KEYS.SAVED_URL_INDEX];
+    const alreadySaved = Array.isArray(indexed)
+        ? indexed.includes(key)
+        : (await getSavedVideos(true)).some(v => v.url === key);
+    if (alreadySaved) {
+        logger.log("[runCapturePipeline] Item already in vault; skipping extraction:", key);
+        return { success: false, message: "Item already in vault" };
+    }
+    capturesInFlight.add(key);
+    try {
+        return await runCapturePipelineInner(data, tabId, windowId);
+    } finally {
+        capturesInFlight.delete(key);
+    }
+}
+
+async function runCapturePipelineInner(data: any, tabId?: number, windowId?: number): Promise<any> {
     logger.log("[runCapturePipeline] Received capture request. url:", data.url, "| thumbnail from content.ts:", !!data.thumbnail, "(len:", data.thumbnail?.length ?? 0, ")");
     try {
         const targetUrl = data.url;
@@ -894,7 +929,9 @@ async function runCapturePipeline(data: any, tabId?: number, windowId?: number):
             });
         }
 
-        return { success: true, data };
+        // Callers only need the outcome. Echoing `data` back would ship the
+        // inline thumbnail (a data URL) into the page's content script.
+        return { success: true };
     } catch (err: any) {
         logger.error("[runCapturePipeline] Unhandled error:", err);
         return { success: false, message: 'Capture pipeline failed' };
@@ -960,7 +997,7 @@ async function runStaleLinkSweep(force = false): Promise<{ started: boolean; ref
         for (let i = 0; i < candidates.length; i++) {
             const item = candidates[i];
             try {
-                const result = await doTabExtraction(item.url, { linkOnly: true });
+                const result = await doTabExtraction(refreshTargetFor(item), { linkOnly: true });
                 if (!result?.src) {
                     logger.warn('[staleSweep] No fresh src for', item.url);
                     continue;
@@ -1059,7 +1096,8 @@ async function setupOffscreenDocument(): Promise<boolean> {
 browser.runtime.onMessage.addListener((request: any, sender: any) => {
     logger.log("[onMessage] Received action:", request.action, "| from tab:", sender?.tab?.id, "url:", sender?.tab?.url?.substring(0, 80));
     if (request.action === "extract_fresh_m3u8") {
-        return doTabExtraction(request.url, { linkOnly: true }).then((res: ExtractionResult | null) => {
+        const target = refreshTargetFor({ url: request.url, sourcePageUrl: request.sourcePageUrl });
+        return doTabExtraction(target, { linkOnly: true }).then((res: ExtractionResult | null) => {
             const src = res?.src || null;
             if (!isSafeLinkReplacement(request.currentSrc, src)) {
                 logger.warn('[extract_fresh_m3u8] Extracted a preview clip; keeping the existing source.', src);
@@ -1194,6 +1232,9 @@ browser.alarms.onAlarm.addListener((alarm) => {
 
 browser.runtime.onInstalled.addListener(() => {
     void scheduleDailyBackupAlarm();
+// Vaults saved before the URL index existed: build it once so content scripts
+// can stop reading the full library.
+void ensureSavedUrlIndex().catch((e) => logger.warn("[startup] Could not build saved URL index:", e));
 });
 
 browser.runtime.onStartup.addListener(() => {

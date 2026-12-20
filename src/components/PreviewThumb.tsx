@@ -56,7 +56,14 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
   useEffect(() => {
     let active = true;
     let retryIndex = 0;
-    const retryDelays = [2000, 5000, 15000, 30000];
+    // Retries only make sense while a preview may still be on its way: just
+    // captured, or generation in progress. An old item with no preview used to
+    // poll too, so opening the dashboard fired five decrypt round trips per
+    // preview-less card for nothing; hovering it still asks for generation.
+    const RECENT_CAPTURE_MS = 2 * 60 * 1000;
+    const mayStillArrive = video.previewStatus === 'pending' || video.previewStatus === 'processing'
+      || (typeof video.timestamp === 'number' && Date.now() - video.timestamp < RECENT_CAPTURE_MS);
+    const retryDelays = mayStillArrive ? [2000, 5000, 15000, 30000] : [];
 
     const attempt = () => {
       console.debug(`[PreviewThumb] attempt ${retryIndex + 1} for: ${video.url}`);
@@ -94,7 +101,7 @@ export const PreviewThumb: React.FC<PreviewThumbProps> = React.memo(({ video }) 
         hoverPollRef.current = null;
       }
     };
-  }, [video.url, video.rawVideoSrc, video.previewStatus]);
+  }, [video.url, video.rawVideoSrc, video.previewStatus, video.timestamp]);
 
   // Control video play/pause based on hover state (for pre-generated WebM previews)
   useEffect(() => {

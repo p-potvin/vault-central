@@ -123,3 +123,21 @@ export function isSafeLinkReplacement(current: string | null | undefined, candid
   if (!current) return true;
   return !(looksLikePreviewMedia(candidate) && !looksLikePreviewMedia(current));
 }
+
+const DIRECT_MEDIA_PATH_RE = /\.(mp4|webm|flv|mkv|mov|m4v|avi|m3u8|mpd)$/i;
+
+/**
+ * Where to re-extract an item's link from. Normally its page (`url`). When the
+ * saved `url` is itself a media file, re-"extracting" it just hands back the
+ * same expired link, so go back to the page that played it, if it is known.
+ */
+export function refreshTargetFor(item: { url: string; sourcePageUrl?: string | null }): string {
+  if (!item.sourcePageUrl) return item.url;
+  let path = item.url;
+  try {
+    path = new URL(item.url).pathname;
+  } catch {
+    path = item.url.split(/[?#]/)[0] ?? item.url;
+  }
+  return DIRECT_MEDIA_PATH_RE.test(path) ? item.sourcePageUrl : item.url;
+}

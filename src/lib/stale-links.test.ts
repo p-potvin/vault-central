@@ -5,6 +5,7 @@ import {
   selectRefreshCandidates,
   isSweepDue,
   STALE_SWEEP_INTERVAL_MS,
+  refreshTargetFor,
 } from './stale-links';
 
 /**
@@ -122,5 +123,24 @@ describe('looksLikePreviewMedia / isSafeLinkReplacement', () => {
     expect(isSafeLinkReplacement(null, clip)).toBe(true);
     expect(isSafeLinkReplacement(clip, clip)).toBe(true);
     expect(isSafeLinkReplacement(real, null)).toBe(false);
+  });
+});
+
+describe('refreshTargetFor', () => {
+  it('re-extracts a page item from its own URL', () => {
+    expect(refreshTargetFor({ url: 'https://site.test/watch/123', sourcePageUrl: 'https://site.test/other' }))
+      .toBe('https://site.test/watch/123');
+  });
+
+  it('goes back to the source page when the saved URL is a signed media file', () => {
+    expect(refreshTargetFor({
+      url: 'https://cdn.site.test/v/clip.mp4?token=abc&expires=1',
+      sourcePageUrl: 'https://site.test/watch/123',
+    })).toBe('https://site.test/watch/123');
+  });
+
+  it('keeps the media URL when no source page is known', () => {
+    expect(refreshTargetFor({ url: 'https://cdn.site.test/v/clip.m3u8?st=1' }))
+      .toBe('https://cdn.site.test/v/clip.m3u8?st=1');
   });
 });

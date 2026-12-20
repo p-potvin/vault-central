@@ -35,6 +35,12 @@ export const VideoDataSchema = z.object({
   canExpire: z.boolean().optional(),
   /** When the link was last successfully re-extracted. */
   lastLinkRefreshAt: z.number().optional(),
+  /**
+   * The page that plays this media, set only when `url` is itself a media file
+   * taken from that page's player. A signed media URL cannot be re-extracted
+   * once it expires; the page that served it can.
+   */
+  sourcePageUrl: z.string().nullable().optional(),
 });
 
 export type VideoData = z.infer<typeof VideoDataSchema>;
