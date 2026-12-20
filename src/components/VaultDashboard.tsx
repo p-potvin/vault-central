@@ -841,9 +841,19 @@ export const VaultDashboard: React.FC = () => {
           onRefresh={async () => {
             setIsRefreshing(true);
             try {
+              // The background sweep may already have refreshed this link while
+              // the player held the old one. Use that before scraping again.
+              const stored = (await getSavedVideos()).find(v => v.url === playingVideo.url);
+              if (stored?.rawVideoSrc && stored.rawVideoSrc !== playingVideo.rawVideoSrc) {
+                setPlayingVideo({ ...playingVideo, rawVideoSrc: stored.rawVideoSrc });
+                setRefreshCount((c) => c + 1);
+                return;
+              }
+
               const response = (await browser.runtime.sendMessage({
                 action: "extract_fresh_m3u8",
                 url: playingVideo.url,
+                sourcePageUrl: playingVideo.sourcePageUrl ?? null,
                 currentSrc: playingVideo.rawVideoSrc ?? null
               })) as { src: string | null; rejected?: string };
 
@@ -862,6 +872,7 @@ export const VaultDashboard: React.FC = () => {
                 const idx = all.findIndex(v => v.url === playingVideo.url);
                 if (idx !== -1) {
                   all[idx].rawVideoSrc = response.src;
+                  all[idx].lastLinkRefreshAt = Date.now();
                   delete all[idx].previewStatus;
                   await saveVideos(all);
                   setItems(all);

@@ -1,6 +1,6 @@
 import browser from 'webextension-polyfill';
-import { VideoData, VideoDataSchema } from '../types/schemas';
 import { STORAGE_KEYS, NOTIFICATION_CONFIG } from '../lib/constants';
+import { looksLikePreviewMedia } from '../lib/stale-links';
 
 /**
  * [VaultAuth] Content Script (Modernized)
@@ -11,43 +11,42 @@ import { STORAGE_KEYS, NOTIFICATION_CONFIG } from '../lib/constants';
 
 const LOG_PREFIX = "[VaultAuth:content]";
 
+/**
+ * This script runs in every tab. Anything it logs stays in that page's console
+ * (and keeps referenced objects alive) for the life of the page, so routine
+ * tracing is off unless explicitly turned on for debugging.
+ */
+const DEBUG = false;
+const debugLog = (...args: unknown[]) => { if (DEBUG) console.log(LOG_PREFIX, ...args); };
+
 let lastHoveredElement: HTMLElement | null = null;
+let lastPointerX = -1;
+let lastPointerY = -1;
 let mutationTimeout: ReturnType<typeof setTimeout> | null = null;
 
 document.addEventListener("mousemove", (e: MouseEvent) => {
-    // ⚡ BOLT OPTIMIZATION:
-    // Calling `document.elementFromPoint` inside a mousemove handler forces the browser
-    // to synchronously recalculate layout and hit-test up to 120 times per second.
-    // Reading the event's composed path or target yields the exact same element
-    // at zero additional computational cost, eliminating scroll jank.
+    // Only record; never hit-test here. Hit-testing happens once, at capture time.
     lastHoveredElement = (e.composedPath?.()[0] as HTMLElement || e.target as HTMLElement);
+    lastPointerX = e.clientX;
+    lastPointerY = e.clientY;
 }, { passive: true });
 
 document.addEventListener("keydown", (e: KeyboardEvent) => {
     if (e.altKey && (e.key === "x" || e.key === "X" || e.code === "KeyX")) {
-        console.log(`${LOG_PREFIX} Alt+X shortcut detected. lastHoveredElement:`, lastHoveredElement?.tagName, lastHoveredElement?.className?.substring(0, 40));
+        debugLog("Alt+X shortcut detected.", lastHoveredElement?.tagName);
         e.preventDefault();
         e.stopPropagation();
         startCaptureFlow();
     }
 }, { capture: true });
 
-function addHeartIndicator(el: HTMLElement) {
-    if (!el || el.querySelector(".vault-heart-indicator")) {
-        console.log(`${LOG_PREFIX} addHeartIndicator: skipped (already present or no element).`);
-        return;
-    }
-    console.log(`${LOG_PREFIX} addHeartIndicator: adding to element`, el.tagName, el.className?.substring(0, 40));
+const HEART_STYLE_ID = "vault-heart-indicator-style";
 
-    const style = window.getComputedStyle(el);
-    if (style.position === "static") {
-        el.style.position = "relative";
-    }
-
-    const heart = document.createElement("div");
-    heart.className = "vault-heart-indicator";
-    const svgNS = "http://www.w3.org/2000/svg";
+/** One shared stylesheet per page, instead of a <style> element inside every heart. */
+function ensureHeartStyles() {
+    if (document.getElementById(HEART_STYLE_ID)) return;
     const styleEl = document.createElement("style");
+    styleEl.id = HEART_STYLE_ID;
     styleEl.textContent = `
         .vault-heart-indicator svg {
             width: 14px;
@@ -64,6 +63,21 @@ function addHeartIndicator(el: HTMLElement) {
             padding: 2px;
         }
     `;
+    (document.head || document.documentElement).appendChild(styleEl);
+}
+
+function addHeartIndicator(el: HTMLElement) {
+    if (!el || el.querySelector(".vault-heart-indicator")) return;
+    ensureHeartStyles();
+
+    const style = window.getComputedStyle(el);
+    if (style.position === "static") {
+        el.style.position = "relative";
+    }
+
+    const heart = document.createElement("div");
+    heart.className = "vault-heart-indicator";
+    const svgNS = "http://www.w3.org/2000/svg";
     const svgEl = document.createElementNS(svgNS, "svg");
     svgEl.setAttribute("viewBox", "0 0 24 24");
     svgEl.setAttribute("fill", "currentColor");
@@ -71,9 +85,8 @@ function addHeartIndicator(el: HTMLElement) {
     const pathEl = document.createElementNS(svgNS, "path");
     pathEl.setAttribute("d", "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z");
     svgEl.appendChild(pathEl);
-    heart.appendChild(styleEl);
     heart.appendChild(svgEl);
-    
+
     Object.assign(heart.style, {
         position: "absolute",
         top: "4px",
@@ -86,71 +99,85 @@ function addHeartIndicator(el: HTMLElement) {
     el.appendChild(heart);
 }
 
-// ⚡ BOLT OPTIMIZATION: Cache saved URLs to prevent redundant extension storage reads
-// and array iterations on every DOM mutation.
+/**
+ * Saved page URLs, read from the small SAVED_URL_INDEX key.
+ *
+ * Deliberately NOT kept fresh with storage.onChanged: a listener there makes the
+ * browser deliver every storage write to every tab, and SAVED_VIDEOS writes carry
+ * the whole library (old and new value) — a full copy per tab per save, which is
+ * what made the browser bloat with many tabs open. Instead the index is re-read
+ * when the tab becomes visible again and after this tab's own captures.
+ */
 let cachedSavedUrls: Set<string> | null = null;
 
-// ⚡ BOLT OPTIMIZATION: Cache parsed URLs to prevent redundant new URL() instantiation
-// which creates an O(N) synchronous bottleneck during repeated extraction attempts.
 const domainCache = new Map<string, string>();
 
 function getSafeHostname(url: string): string {
-    if (domainCache.has(url)) return domainCache.get(url)!;
+    const cached = domainCache.get(url);
+    if (cached !== undefined) return cached;
+    let hostname = window.location.hostname;
+    try { hostname = new URL(url).hostname; } catch { /* keep page hostname */ }
+    if (domainCache.size > 200) domainCache.clear();
+    domainCache.set(url, hostname);
+    return hostname;
+}
+
+async function loadSavedUrlIndex(): Promise<Set<string>> {
     try {
-        const hostname = new URL(url).hostname;
-        domainCache.set(url, hostname);
-        return hostname;
-    } catch {
-        domainCache.set(url, window.location.hostname);
-        return window.location.hostname;
+        const stored = await browser.storage.local.get(STORAGE_KEYS.SAVED_URL_INDEX);
+        const urls = stored[STORAGE_KEYS.SAVED_URL_INDEX];
+        return new Set(Array.isArray(urls) ? (urls as string[]) : []);
+    } catch (e) {
+        debugLog("Could not read saved URL index:", e);
+        return new Set();
     }
 }
 
-// Listen for storage changes to keep cache fresh
-if (browser.storage && browser.storage.onChanged) {
-    browser.storage.onChanged.addListener((changes, areaName) => {
-        if (areaName === 'local' && changes[STORAGE_KEYS.SAVED_VIDEOS]) {
-            const newValue = (changes[STORAGE_KEYS.SAVED_VIDEOS].newValue as VideoData[] | undefined) || [];
-            cachedSavedUrls = new Set(newValue.map((v: VideoData) => v.url));
-            console.log(`${LOG_PREFIX} Storage changed. Updated cachedSavedUrls count: ${cachedSavedUrls.size}`);
-            // Reset scanned status on all links so the updated cache is applied correctly
-            document.querySelectorAll("a[data-vault-scanned]").forEach(link => {
-                link.removeAttribute('data-vault-scanned');
-            });
-            highlightVaultItems();
-        }
-    });
+let observerAttached = false;
+
+function syncObserver() {
+    const wanted = !!cachedSavedUrls && cachedSavedUrls.size > 0 && !!document.body;
+    if (wanted && !observerAttached) {
+        observer.observe(document.body, { childList: true, subtree: true });
+        observerAttached = true;
+    } else if (!wanted && observerAttached) {
+        observer.disconnect();
+        observerAttached = false;
+        if (mutationTimeout) { clearTimeout(mutationTimeout); mutationTimeout = null; }
+    }
+}
+
+/** Re-read the index; rescan every link only if the saved set actually changed. */
+async function refreshSavedUrls() {
+    const next = await loadSavedUrlIndex();
+    const prev = cachedSavedUrls;
+    const changed = !prev || prev.size !== next.size || [...next].some(u => !prev.has(u));
+    cachedSavedUrls = next;
+    if (changed && prev) {
+        document.querySelectorAll("a[data-vault-scanned]").forEach(link => link.removeAttribute('data-vault-scanned'));
+        document.querySelectorAll(".vault-heart-indicator").forEach(heart => {
+            const link = heart.parentElement as HTMLAnchorElement | null;
+            if (link && link.href && !next.has(link.href)) heart.remove();
+        });
+    }
+    syncObserver();
+    highlightVaultItems();
 }
 
 /**
  * Scans the page for saved videos and marks them
  */
-async function highlightVaultItems() {
-    //console.log(`${LOG_PREFIX} highlightVaultItems: scanning page for saved URLs...`);
+function highlightVaultItems() {
+    if (!cachedSavedUrls || cachedSavedUrls.size === 0) return;
     try {
-        if (!cachedSavedUrls) {
-            const storage = await browser.storage.local.get(STORAGE_KEYS.SAVED_VIDEOS);
-            const savedVideos = (storage[STORAGE_KEYS.SAVED_VIDEOS] || []) as VideoData[];
-            cachedSavedUrls = new Set(savedVideos.map((v: VideoData) => v.url));
-            //console.log(`${LOG_PREFIX} highlightVaultItems: populated cache with ${cachedSavedUrls.size} items.`);
-        }
-        
-        if (cachedSavedUrls.size === 0) return;
-
-        // ⚡ BOLT OPTIMIZATION: Only select anchor tags that haven't been scanned yet.
-        // This reduces O(N) checking (where N is all links on the page) to O(new_links)
-        // when the MutationObserver fires on infinitely scrolling pages.
+        // Only anchors not scanned yet: O(new links) on infinitely scrolling pages.
         const links = document.querySelectorAll<HTMLAnchorElement>("a:not([data-vault-scanned])");
-        let marked = 0;
-
         links.forEach(link => {
             link.setAttribute('data-vault-scanned', 'true');
-            if (cachedSavedUrls && cachedSavedUrls.has(link.href)) {
+            if (cachedSavedUrls!.has(link.href)) {
                 addHeartIndicator(link as HTMLElement);
-                marked++;
             }
         });
-        //console.log(`${LOG_PREFIX} highlightVaultItems: marked ${marked} links out of ${links.length} newly found on page.`);
     } catch (e) {
         console.error(`${LOG_PREFIX} Highlight failure:`, e);
     }
@@ -302,22 +329,25 @@ function updateNotificationOffsets() {
     });
 }
 
+/** Longest edge of a captured frame. The thumbnail is stored inline on the record. */
+const MAX_FRAME_EDGE = 480;
+
 function captureVideoFrame(video: HTMLVideoElement): string | null {
     try {
-        console.log(`${LOG_PREFIX} captureVideoFrame: attempting capture. videoWidth=${video.videoWidth}, videoHeight=${video.videoHeight}, readyState=${video.readyState}`);
+        if (video.readyState < 2) return null; // no decoded frame yet
+        const w = video.videoWidth || 640;
+        const h = video.videoHeight || 360;
+        const scale = Math.min(1, MAX_FRAME_EDGE / Math.max(w, h));
         const canvas = document.createElement('canvas');
-        canvas.width = video.videoWidth || 640;
-        canvas.height = video.videoHeight || 360;
+        canvas.width = Math.round(w * scale);
+        canvas.height = Math.round(h * scale);
         const ctx = canvas.getContext('2d');
-        if (ctx) {
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.6);
-            console.log(`${LOG_PREFIX} captureVideoFrame: success. dataUrl length=${dataUrl.length}`);
-            return dataUrl;
-        }
-        console.warn(`${LOG_PREFIX} captureVideoFrame: canvas.getContext('2d') returned null.`);
+        if (!ctx) return null;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/jpeg', 0.6);
     } catch (e) {
-        console.warn(`${LOG_PREFIX} Failed to capture video frame:`, e);
+        // Cross-origin video taints the canvas; the background falls back to a tab screenshot.
+        debugLog("Failed to capture video frame:", e);
     }
     return null;
 }
@@ -403,93 +433,179 @@ function extractSurroundingMetadata(element: HTMLElement | null) {
     return { title, author, duration };
 }
 
-function getBestTarget(element: HTMLElement | null): { url: string, isDirectVideo: boolean, fallbackThumbnail: string | null, element: HTMLElement | null, localMeta: {title: string, author: string} } {
-    let result = { 
-        url: window.location.href, 
-        isDirectVideo: false, 
+function stripHash(url: string): string {
+    const i = url.indexOf('#');
+    return i === -1 ? url : url.slice(0, i);
+}
+
+/**
+ * A link worth saving instead of the page itself: real http(s), and not just
+ * this page again (an in-page "#" anchor, a sort toggle pointing back here...).
+ */
+function isUsefulHref(href: string | null | undefined): href is string {
+    if (!href) return false;
+    if (!/^https?:/i.test(href)) return false;
+    return stripHash(href) !== stripHash(window.location.href);
+}
+
+function anchorHref(el: Element | null | undefined): string | null {
+    const a = el?.closest?.('a[href]') as HTMLAnchorElement | null | undefined;
+    return a && isUsefulHref(a.href) ? a.href : null;
+}
+
+/** Sites that open the video from a click handler keep the target in a data attribute. */
+function dataHref(el: Element | null | undefined): string | null {
+    const host = el?.closest?.('[data-href], [data-url], [data-link], [data-video-url]');
+    if (!host) return null;
+    const raw = host.getAttribute('data-href') || host.getAttribute('data-url')
+        || host.getAttribute('data-link') || host.getAttribute('data-video-url');
+    if (!raw) return null;
+    try {
+        const abs = new URL(raw, window.location.href).href;
+        return isUsefulHref(abs) ? abs : null;
+    } catch {
+        return null;
+    }
+}
+
+function imageSrc(img: HTMLImageElement | null | undefined): string | null {
+    if (!img) return null;
+    const src = img.currentSrc || img.src || img.getAttribute('data-src') || img.getAttribute('data-original') || '';
+    return src && !src.startsWith('data:image/gif') ? src : null;
+}
+
+/**
+ * Walk up from the hovered element to the smallest ancestor that looks like a
+ * video card: one holding a useful link. Stops before reaching a container
+ * much larger than the hovered thing (a whole grid or the page), where the
+ * "nearest link" would be an arbitrary neighbour.
+ */
+function findCard(element: HTMLElement): { card: HTMLElement; href: string } | null {
+    const startRect = element.getBoundingClientRect();
+    const startArea = Math.max(1, startRect.width * startRect.height);
+    const viewportArea = window.innerWidth * window.innerHeight;
+
+    let node: HTMLElement | null = element;
+    for (let depth = 0; node && node !== document.body && depth < 8; depth++, node = node?.parentElement ?? null) {
+        const rect = node.getBoundingClientRect();
+        const area = rect.width * rect.height;
+        if (depth > 0 && (area > startArea * 12 || area > viewportArea * 0.6)) break;
+
+        const anchors = [...node.querySelectorAll<HTMLAnchorElement>('a[href]')].filter(a => isUsefulHref(a.href));
+        if (anchors.length === 0) continue;
+
+        // Several links in one card (title, thumbnail, channel...): the one that
+        // wraps the picture is the video; otherwise the best-looking URL, then
+        // the href repeated most often (title and thumb usually share it).
+        const counts = new Map<string, number>();
+        anchors.forEach(a => counts.set(a.href, (counts.get(a.href) || 0) + 1));
+        const best = anchors.sort((x, y) => {
+            const xm = x.querySelector('img, video, picture') ? 1 : 0;
+            const ym = y.querySelector('img, video, picture') ? 1 : 0;
+            if (xm !== ym) return ym - xm;
+            const ds = scoreUrl(y.href) - scoreUrl(x.href);
+            if (ds !== 0) return ds;
+            return (counts.get(y.href) || 0) - (counts.get(x.href) || 0);
+        })[0];
+        return { card: node, href: best.href };
+    }
+    return null;
+}
+
+/**
+ * The smallest ancestor of the link's element that holds a picture, without
+ * climbing into a neighbouring card (one that links somewhere else).
+ */
+function thumbScopeFor(host: Element, url: string): Element {
+    let node: Element | null = host;
+    for (let depth = 0; node && node !== document.body && depth < 6; depth++, node = node.parentElement) {
+        const foreign = [...node.querySelectorAll<HTMLAnchorElement>('a[href]')]
+            .some(a => isUsefulHref(a.href) && a.href !== url && a.querySelector('img, video, picture'));
+        if (foreign) break;
+        if (node.querySelector('img, video')) return node;
+    }
+    return host;
+}
+
+function getBestTarget(element: HTMLElement | null): TargetPayload & { element: HTMLElement | null } {
+    const result: TargetPayload & { element: HTMLElement | null } = {
+        url: window.location.href,
+        isDirectVideo: false,
         fallbackThumbnail: null as string | null,
         element: element,
         localMeta: extractSurroundingMetadata(element)
     };
 
-    console.log(`${LOG_PREFIX} getBestTarget: element=`, element?.tagName, element?.className?.substring(0, 40));
-    console.log(`${LOG_PREFIX} getBestTarget: localMeta=`, result.localMeta);
+    if (!element) return result;
 
-    if (!element) {
-        console.warn(`${LOG_PREFIX} getBestTarget: no element. Falling back to window.location.href:`, result.url);
+    // Everything under the pointer, top-most first. Hover previews and overlay
+    // divs often sit above the card's <a>, so the hovered element alone has no
+    // link even though one is right underneath it.
+    const stack: Element[] = lastPointerX >= 0
+        ? document.elementsFromPoint(lastPointerX, lastPointerY).slice(0, 12)
+        : [];
+    if (!stack.includes(element)) stack.unshift(element);
+
+    let url: string | null = null;
+    let host: Element | null = null;
+    for (const el of stack) {
+        url = anchorHref(el) || dataHref(el);
+        if (url) { host = el; break; }
+    }
+    let card: { card: HTMLElement; href: string } | null = null;
+    if (!url) {
+        card = findCard(element);
+        if (card) url = card.href;
+    }
+
+    // Thumbnail: a still from a playing (non-preview) video, else the card's image.
+    const scope: Element = card?.card || (host && url ? thumbScopeFor(host, url) : null) || element;
+    const video = (element.closest('video') || scope.querySelector('video')) as HTMLVideoElement | null;
+    const videoSrc = video ? (video.currentSrc || video.src || video.querySelector('source')?.src || '') : '';
+    const isPreviewClip = !!videoSrc && looksLikePreviewMedia(videoSrc);
+
+    const img = element.tagName.toLowerCase() === 'img'
+        ? element as HTMLImageElement
+        : (scope.querySelector('img') as HTMLImageElement | null);
+    // Prefer the static image over a frame of a hover clip: the clip frame is
+    // whatever moment the hover happened to be on.
+    result.fallbackThumbnail = (!isPreviewClip && video ? captureVideoFrame(video) : null) || imageSrc(img)
+        || (video ? captureVideoFrame(video) : null);
+
+    if (url) {
+        result.url = url;
+        result.isDirectVideo = scoreUrl(url) >= 1000;
+        if (card?.card && !result.localMeta.title) {
+            result.localMeta = extractSurroundingMetadata(card.card);
+        }
         return result;
     }
 
-    const video = element.closest('video') || element.querySelector('video');
-    if (video) {
-        console.log(`${LOG_PREFIX} getBestTarget: found <video> element. Attempting frame capture.`);
-        result.fallbackThumbnail = captureVideoFrame(video as HTMLVideoElement);
-    } else if (element.tagName.toLowerCase() === 'img') {
-        result.fallbackThumbnail = (element as HTMLImageElement).src;
-        console.log(`${LOG_PREFIX} getBestTarget: element is <img>. fallbackThumbnail src length=${result.fallbackThumbnail?.length ?? 0}`);
-    } else {
-        const img = element.querySelector('img');
-        if (img) {
-            result.fallbackThumbnail = img.src;
-            console.log(`${LOG_PREFIX} getBestTarget: found child <img>. fallbackThumbnail src length=${result.fallbackThumbnail?.length ?? 0}`);
-        } else {
-            console.log(`${LOG_PREFIX} getBestTarget: no <video> or <img> found under element. fallbackThumbnail will be null.`);
-        }
+    // No link anywhere: the video playing on this page. A hover clip is not the
+    // video, so it never stands in for one.
+    if (video && videoSrc && !videoSrc.startsWith('blob:') && !isPreviewClip) {
+        result.url = videoSrc;
+        result.isDirectVideo = true;
+        result.sourcePageUrl = window.location.href;
     }
-
-    const anchor = element.closest('a');
-    if (anchor && anchor.href) {
-        result.url = anchor.href;
-        const score = scoreUrl(anchor.href);
-        if (score >= 1000) result.isDirectVideo = true;
-        console.log(`${LOG_PREFIX} getBestTarget: resolved URL from anchor href:`, result.url, "| score:", score, "| isDirectVideo:", result.isDirectVideo);
-        return result;
-    }
-
-    if (video) {
-        const src = (video as HTMLVideoElement).src || (video as HTMLVideoElement).querySelector('source')?.src;
-        if (src && !src.startsWith('blob:')) {
-            result.url = src;
-            result.isDirectVideo = true;
-            console.log(`${LOG_PREFIX} getBestTarget: resolved URL from video.src:`, result.url);
-            return result;
-        } else {
-            console.warn(`${LOG_PREFIX} getBestTarget: video.src is a blob or empty:`, (video as HTMLVideoElement).src);
-        }
-    }
-
-    // Coordinate Fallback with scoreUrl prioritization
-    const rect = element.getBoundingClientRect();
-    const x = rect.left + rect.width / 2;
-    const y = rect.top + rect.height / 2;
-    
-    const nearbyLinks = [
-        document.elementFromPoint(x, y - 30)?.closest('a'),
-        document.elementFromPoint(x, y + 30)?.closest('a'),
-        document.elementFromPoint(x - 30, y)?.closest('a'),
-        document.elementFromPoint(x + 30, y)?.closest('a')
-    ].filter((link): link is HTMLAnchorElement => link !== undefined && link !== null && !!link.href);
-
-    if (nearbyLinks.length > 0) {
-        nearbyLinks.sort((a, b) => scoreUrl(b.href) - scoreUrl(a.href));
-        result.url = nearbyLinks[0].href;
-        if (scoreUrl(result.url) >= 1000) result.isDirectVideo = true;
-        console.log(`${LOG_PREFIX} getBestTarget: resolved URL from coordinate fallback:`, result.url, "| score:", scoreUrl(result.url));
-    } else {
-        console.warn(`${LOG_PREFIX} getBestTarget: no anchor found via coordinates. Using window.location.href:`, result.url);
-    }
-
     return result;
 }
 
+let lastCaptureAt = 0;
+
 function startCaptureFlow() {
+    // Alt+X reaches us twice when both the page listener and the extension
+    // command fire for the same keypress; one capture is enough.
+    const now = Date.now();
+    if (now - lastCaptureAt < 800) return;
+    lastCaptureAt = now;
+
     const target = getBestTarget(lastHoveredElement);
-    console.log(`${LOG_PREFIX} startCaptureFlow: resolved target URL:`, target.url, "| isDirectVideo:", target.isDirectVideo, "| fallbackThumbnail present:", !!target.fallbackThumbnail, "(len:", target.fallbackThumbnail?.length ?? 0, ")");
+    debugLog("startCaptureFlow: target", target.url, "direct:", target.isDirectVideo);
 
     // Optimistic notification: once a candidate link is locked in, the chance
-    // of a fatal pipeline failure is low. We tell the user "saved" immediately
-    // and let the heavy work run detached. If the pipeline genuinely fails
-    // later, attemptExtraction surfaces a separate error toast.
+    // of a fatal pipeline failure is low. If the pipeline genuinely fails later,
+    // attemptExtraction surfaces a separate error toast.
     const titleHint = (target.localMeta.title?.substring(0, 28))
         || target.url.split('/').pop()?.substring(0, 28)
         || 'Item';
@@ -506,6 +622,8 @@ export interface TargetPayload {
     isDirectVideo: boolean;
     fallbackThumbnail: string | null;
     element?: HTMLElement | null;
+    /** Set when `url` is this page's own media file: where a refresh must go. */
+    sourcePageUrl?: string;
     localMeta: {
         title: string;
         author: string;
@@ -516,11 +634,7 @@ export interface TargetPayload {
 type CaptureResponse = { success?: boolean; message?: string };
 
 function attemptExtraction(target: TargetPayload): Promise<CaptureResponse> {
-    console.log(`${LOG_PREFIX} attemptExtraction: url=${target.url} | isDirectVideo=${target.isDirectVideo} | thumbnail present=${!!target.fallbackThumbnail} (len=${target.fallbackThumbnail?.length ?? 0})`);
-    
     const isLocalCapture = target.url === window.location.href || target.isDirectVideo;
-    console.log(`${LOG_PREFIX} attemptExtraction: isLocalCapture=${isLocalCapture} (target.url === window.location.href: ${target.url === window.location.href})`);
-    
     const safeHostname = getSafeHostname(target.url);
 
     const metaDataPayload = isLocalCapture ? {
@@ -532,6 +646,7 @@ function attemptExtraction(target: TargetPayload): Promise<CaptureResponse> {
     } : {
         title: target.localMeta.title || target.url.split('/').pop() || "Captured Link",
         author: target.localMeta.author || safeHostname,
+        duration: target.localMeta.duration || 0,
         tags: [] as string[],
         date: new Date().toISOString()
     };
@@ -540,22 +655,22 @@ function attemptExtraction(target: TargetPayload): Promise<CaptureResponse> {
         url: target.url,
         // Origin URL = page the user fired Alt+X from. The decision tree
         // distinguishes "scraper tab landed on the same page" (1b — duplicate)
-        // from "landed somewhere new". When duplicate, origin metadata is
-        // already canonical so the scraper just needs the source URL/preview.
+        // from "landed somewhere new". It is also what a refresh goes back to
+        // when `url` is itself a signed media file.
         originUrl: window.location.href,
         originTitle: document.title || '',
         thumbnail: target.fallbackThumbnail || "",
+        ...(target.sourcePageUrl ? { sourcePageUrl: target.sourcePageUrl } : {}),
         ...metaDataPayload
     };
 
-    console.log(`${LOG_PREFIX} attemptExtraction: sending process_capture. title="${payload.title}" | author="${payload.author}" | thumbnail len=${payload.thumbnail.length} | tags=${payload.tags?.length ?? 0}`);
+    debugLog("attemptExtraction: sending process_capture for", payload.url);
 
     return browser.runtime.sendMessage({
         action: "process_capture",
         data: payload
     }).then((res: unknown) => {
         const response = res as CaptureResponse | undefined;
-        console.log(`${LOG_PREFIX} attemptExtraction: background responded:`, response);
         // The optimistic success toast was already shown by startCaptureFlow.
         // Only surface a NEW error toast on actual failure — and only if it's
         // not the harmless "already saved" duplicate path.
@@ -564,11 +679,11 @@ function attemptExtraction(target: TargetPayload): Promise<CaptureResponse> {
             return { success: false, message: 'Extension background offline' };
         }
         if (response.success) {
-            highlightVaultItems();
-        } else if (response.message && !/already in vault/i.test(response.message)) {
+            void refreshSavedUrls();
+        } else if (response.message && !/already in vault|already being captured/i.test(response.message)) {
             showVaultNotification('error', `Capture failed: ${response.message}`);
         }
-        return response;
+        return { success: response.success, message: response.message };
     }).catch((e: Error) => {
         console.error(`${LOG_PREFIX} attemptExtraction: Message passing error:`, e);
         showVaultNotification('error', 'Capture failed: connection lost');
@@ -578,11 +693,9 @@ function attemptExtraction(target: TargetPayload): Promise<CaptureResponse> {
 }
 
 browser.runtime.onMessage.addListener((request: any, sender: any) => {
-    console.log(`${LOG_PREFIX} onMessage: received action="${request.action || request.type}"`);
     if (request.action === "ping") return Promise.resolve(true);
 
     if (request.action === "extract_video") {
-        console.log(`${LOG_PREFIX} onMessage: extract_video requested. Forcing extraction from DOM...`);
         const target = getBestTarget(lastHoveredElement);
         return attemptExtraction(target);
     }
@@ -595,7 +708,6 @@ browser.runtime.onMessage.addListener((request: any, sender: any) => {
     }
 
     if (request.type === "capture-video" || request.action === "capture-video") {
-        console.log(`${LOG_PREFIX} onMessage: capture-video triggered from background command.`);
         startCaptureFlow();
         return Promise.resolve(true);
     }
@@ -654,21 +766,17 @@ if (location.search.includes('__vaultTest=1')) {
 const observer = new MutationObserver(() => {
     if (mutationTimeout) clearTimeout(mutationTimeout);
     mutationTimeout = setTimeout(() => {
-        //console.log(`${LOG_PREFIX} MutationObserver: DOM changed. Rescanning for saved items...`);
+        mutationTimeout = null;
         highlightVaultItems();
     }, 1200);
 });
 
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void refreshSavedUrls();
+});
+
 if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
-    //console.log(`${LOG_PREFIX} MutationObserver attached. Running initial highlightVaultItems.`);
-    highlightVaultItems();
+    void refreshSavedUrls();
 } else {
-    window.addEventListener("DOMContentLoaded", () => {
-        if (document.body) {
-            observer.observe(document.body, { childList: true, subtree: true });
-            //console.log(`${LOG_PREFIX} DOMContentLoaded: MutationObserver attached. Running initial highlightVaultItems.`);
-            highlightVaultItems();
-        }
-    });
+    window.addEventListener("DOMContentLoaded", () => { void refreshSavedUrls(); }, { once: true });
 }

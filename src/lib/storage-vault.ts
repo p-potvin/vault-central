@@ -281,7 +281,10 @@ export async function clearSyncedVideos(): Promise<void> {
  */
 export async function saveVideos(videos: VideoData[]): Promise<void> {
   try {
-    await browser.storage.local.set({ [STORAGE_KEYS.SAVED_VIDEOS]: videos });
+    await browser.storage.local.set({
+      [STORAGE_KEYS.SAVED_VIDEOS]: videos,
+      [STORAGE_KEYS.SAVED_URL_INDEX]: buildSavedUrlIndex(videos),
+    });
     if (await getSyncEnabled()) {
       try {
         await saveSyncedVideos(videos);
@@ -293,4 +296,25 @@ export async function saveVideos(videos: VideoData[]): Promise<void> {
     console.error("[VaultAuth] Failed to save videos:", error);
     throw new Error("Persistence error: Industrial-Cyber integrity compromised.");
   }
+}
+
+/** The saved items' page URLs: what a link on a page is matched against. */
+export function buildSavedUrlIndex(videos: Array<Pick<VideoData, 'url'>>): string[] {
+  const urls = new Set<string>();
+  for (const v of videos) {
+    if (v?.url) urls.add(v.url);
+  }
+  return [...urls];
+}
+
+/**
+ * Write the URL index if it is missing (vaults saved before it existed).
+ * Cheap when it is already there: one small key read.
+ */
+export async function ensureSavedUrlIndex(): Promise<void> {
+  const existing: { [key: string]: any } = await browser.storage.local.get(STORAGE_KEYS.SAVED_URL_INDEX);
+  if (Array.isArray(existing[STORAGE_KEYS.SAVED_URL_INDEX])) return;
+  const raw: { [key: string]: any } = await browser.storage.local.get(STORAGE_KEYS.SAVED_VIDEOS);
+  const videos = Array.isArray(raw[STORAGE_KEYS.SAVED_VIDEOS]) ? raw[STORAGE_KEYS.SAVED_VIDEOS] : [];
+  await browser.storage.local.set({ [STORAGE_KEYS.SAVED_URL_INDEX]: buildSavedUrlIndex(videos) });
 }
