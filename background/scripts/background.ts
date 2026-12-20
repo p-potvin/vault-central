@@ -784,8 +784,14 @@ async function runCapturePipeline(data: any, tabId?: number, windowId?: number):
     }
     // Check before the expensive part: extraction opens a window and may fetch
     // the whole video, which is wasted work for an item already saved.
-    const existing = await getSavedVideos(true);
-    if (existing.some(v => v.url === key)) {
+    // The URL index is enough to answer this; it only falls back to the full
+    // records on a vault whose index has not been built yet.
+    const stored: any = await browser.storage.local.get(STORAGE_KEYS.SAVED_URL_INDEX);
+    const indexed = stored?.[STORAGE_KEYS.SAVED_URL_INDEX];
+    const alreadySaved = Array.isArray(indexed)
+        ? indexed.includes(key)
+        : (await getSavedVideos(true)).some(v => v.url === key);
+    if (alreadySaved) {
         logger.log("[runCapturePipeline] Item already in vault; skipping extraction:", key);
         return { success: false, message: "Item already in vault" };
     }
